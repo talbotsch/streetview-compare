@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-title" content="Then + Now">
+<meta name="robots" content="noindex">
+<title>Street View: then and now</title>
+<style>
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{height:100dvh;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);display:flex;flex-direction:column;background:#17191b;color:#eceeef;font:14px/1.4 "Segoe UI",system-ui,sans-serif}
+button,input,select{font:inherit;color:inherit;background:#2a2e31;border:1px solid #454b50;border-radius:5px;height:34px;padding:0 11px}
+button{cursor:pointer}button:hover:not(:disabled){background:#383d42}button:disabled{opacity:.35;cursor:default}
+:focus-visible{outline:2px solid #6db3f2;outline-offset:1px}
+#top{display:flex;gap:8px;padding:8px;align-items:center;flex-wrap:wrap}
+#go{display:flex;gap:8px;flex:1 1 320px}#q{flex:1;min-width:0}
+#lock[aria-pressed=true]{background:#1f5f93;border-color:#4c93cb}
+#msg{padding:0 10px 8px;color:#ffcf7d}#msg:empty{display:none}
+#panes{flex:1;display:flex;gap:4px;min-height:0}
+.side{flex:1 1 0;min-width:0;display:flex;flex-direction:column}
+.bar{display:flex;gap:6px;align-items:center;padding:6px 8px;background:#202326}
+.date{font-size:16px;font-weight:600;min-width:150px}
+.note{color:#ffcf7d;font-size:13px}
+.view{flex:1;min-height:0;background:#000}
+dialog{background:#202326;color:inherit;border:1px solid #454b50;border-radius:8px;max-width:520px;padding:20px}
+dialog::backdrop{background:#000a}dialog h2{margin:0 0 8px;font-size:18px}dialog a{color:#8cc4f5}
+dialog input{width:100%;margin:8px 0 14px}dialog .row{display:flex;gap:8px;justify-content:flex-end}
+@media(pointer:coarse){input,select{font-size:16px}button{min-width:40px;height:40px}input,select{height:40px}}
+@media(max-width:700px){#panes{flex-direction:column}}
+</style>
+</head>
+<body>
+<div id="top">
+  <form id="go"><input id="q" aria-label="Place" placeholder="Paste a Google Maps link, coordinates or an address"><button>Go</button></form>
+  <button id="lock" aria-pressed="true" title="On: both sides turn, zoom and walk together. Turn off to nudge one side, then back on to keep the nudge.">Views locked</button>
+  <button id="match" title="Remove any nudge and point the right side exactly where the left is pointing">Match right to left</button>
+  <button id="key">API key</button>
+</div>
+<div id="msg" role="status"></div>
+<div id="panes"></div>
+<dialog id="dlg"><form method="dialog">
+  <h2>Google Maps API key</h2>
+  <div>Without a key Google shows the images colour-inverted with a watermark. The key is kept only in this browser. See README.md for how to make one.</div>
+  <input id="keyin" type="password" autocomplete="off" aria-label="API key">
+  <div class="row"><button value="cancel" formnovalidate>Cancel</button><button value="save">Save and reload</button></div>
+</form></dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const START = {lat:34.0916382, lng:-118.2796182, heading:223.45, pitch:-6.18, zoom:1.26};
+const MON = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
+const label = t => { const d = new Date(t); return MON[d.getMonth()] + ' ' + d.getFullYear(); };
+const say = t => { $('msg').textContent = t || ''; };
+const norm = h => ((h + 540) % 360) - 180;
+
+let svc, locked = true, busy = false, lead = 0, ticket = 0;
+let offset = {heading:0, pitch:0};          // right minus left, kept when views are re-locked
+// target: the held date (ms) or 'latest'. times: captures at the current spot. spot: id of the last lookup.
+const S = [0, 1].map(i => ({i, target: i ? 'latest' : +new Date(2009, 3, 1), times: [], spot: 0, want: null}));
+
+for (const s of S) {
+  const el = document.createElement('section');
+  el.className = 'side';
+  el.innerHTML = `<div class="bar"><button aria-label="Older">&#8249;</button><select class="date" aria-label="${s.i ? 'Right' : 'Left'} date"></select><button aria-label="Newer">&#8250;</button><span class="note"></span></div><div class="view"></div>`;
+  $('panes').append(el);
+  [s.older, s.newer] = el.querySelectorAll('button');
+  s.sel = el.querySelector('select'); s.note = el.querySelector('.note'); s.view = el.querySelector('.view');
+  s.sel.onchange = () => { s.target = s.sel.value === 'latest' ? 'latest' : +s.sel.value; show(s); };
+  const step = n => { const t = s.times[s.times.indexOf(pick(s)) + n]; if (t) { s.target = t.t; show(s); } };
+  s.older.onclick = () => step(-1); s.newer.onclick = () => step(1);
+}
+
+// The dated list is not in Google's documentation and its date field is renamed between
+// releases, so find the date by type rather than by name.
+function timesOf(data) {
+  const out = (data.time || []).map(e => {
+    const d = Object.values(e).find(v => v && typeof v.getTime === 'function');
+    return d && {pano: e.pano, t: +d};
+  }).filter(Boolean);
+  if (!out.length && data.imageDate) {
+    const [y, m] = data.imageDate.split('-').map(Number);
+    out.push({pano: data.location.pano, t: +new Date(y, (m || 1) - 1, 1)});
+  }
+  return out.sort((a, b) => a.t - b.t);
+}
+function pick(s) {
+  if (s.target === 'latest') return s.times.at(-1);
+  return s.times.reduce((a, b) => Math.abs(b.t - s.target) < Math.abs(a.t - s.target) ? b : a, s.times[0]);
+}
+function show(s) {
+  const c = pick(s); if (!c) return;
+  s.sel.replaceChildren(new Option('Latest (' + label(s.times.at(-1).t) + ')', 'latest'),
+    ...s.times.slice().reverse().map(x => new Option(label(x.t), x.t)));
+  s.sel.value = s.target === 'latest' ? 'latest' : String(c.t);
+  const off = s.target !== 'latest' && label(c.t) !== label(s.target);
+  s.note.textContent = off ? 'Nearest to ' + label(s.target) + ' here' : '';
+  const n = s.times.indexOf(c);
+  s.older.disabled = n <= 0; s.newer.disabled = n >= s.times.length - 1;
+  s.want = c.pano;
+  if (s.p.getPano() !== c.pano) s.p.setPano(c.pano);
+  save();
+}
+async function lookup(req) { return (await svc.getPanorama(req)).data; }
+const near = location => lookup({location, radius: 60, preference: 'nearest', sources: ['outdoor']});
+
+// An old capture often lists fewer dates than the newest one beside it, so merge both lists.
+async function allTimes(data) {
+  const own = timesOf(data);
+  let more = []; try { more = timesOf(await near(data.location.latLng)); } catch {}
+  return own.concat(more.filter(m => !own.some(o => label(o.t) === label(m.t)))).sort((a, b) => a.t - b.t);
+}
+function land(times, sides) {
+  const spot = ++ticket;
+  for (const s of sides) { s.times = times; s.spot = spot; show(s); }
+}
+// Someone walked on side s: bring the other side along, each side keeping its held date.
+async function moved(s) {
+  const pano = s.p.getPano();
+  if (!pano || pano === s.want) return;
+  s.want = pano; lead = s.i;
+  const mine = ++ticket;
+  try {
+    const times = await allTimes(await lookup({pano}));
+    if (mine === ticket) { say(''); land(times, locked ? S : [s]); }
+  } catch { if (mine === ticket) say('Google has no date list for that spot.'); }
+}
+function look(s) {
+  if (busy) return;
+  lead = s.i;
+  if (locked) {
+    busy = true;
+    const o = S[1 - s.i], k = s.i ? -1 : 1, v = s.p.getPov();
+    o.p.setPov({heading: v.heading + k * offset.heading, pitch: Math.max(-90, Math.min(90, v.pitch + k * offset.pitch))});
+    o.p.setZoom(s.p.getZoom());
+    busy = false;
+  }
+  save();
+}
+let saveT;
+function save() {
+  clearTimeout(saveT);
+  saveT = setTimeout(() => {
+    const p = S[0].p.getPosition(), v = S[0].p.getPov(); if (!p) return;
+    history.replaceState(null, '', '#' + [p.lat().toFixed(6), p.lng().toFixed(6), v.heading.toFixed(1), v.pitch.toFixed(1), S[0].p.getZoom().toFixed(2), S[0].target, S[1].target].join(','));
+  }, 400);
+}
+function parse(text) {
+  let t = text; try { t = decodeURIComponent(text); } catch {}
+  const at = t.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/), plain = t.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/), m = at || plain;
+  if (!m) return null;
+  const num = re => { const x = at && t.match(re); return x ? +x[1] : undefined; };
+  const fov = num(/,(\d+(?:\.\d+)?)y/), tilt = num(/,(\d+(?:\.\d+)?)t(?:[\/,?]|$)/);
+  return {lat: +m[1], lng: +m[2], heading: num(/,(-?\d+(?:\.\d+)?)h/), pitch: tilt === undefined ? undefined : tilt - 90,
+    zoom: fov ? Math.log2(180 / fov) : undefined, pano: (t.match(/!1s([\w-]{22})!2e0/) || [])[1]};
+}
+async function goTo(v) {
+  const mine = ++ticket; say('Looking up dates...');
+  let d;
+  try { if (v.pano) { d = await lookup({pano: v.pano}); if (timesOf(d).length < 2) d = null; } } catch {}
+  try { d = d || await near({lat: v.lat, lng: v.lng}); }
+  catch { if (mine === ticket) say('No street-level Street View within 60 m of there.'); return; }
+  const times = await allTimes(d);
+  if (mine !== ticket) return;
+  say(''); offset = {heading: 0, pitch: 0};
+  land(times, S);
+  busy = true;
+  for (const s of S) {
+    const o = s.p.getPov();
+    s.p.setPov({heading: v.heading ?? o.heading, pitch: v.pitch ?? o.pitch});
+    if (v.zoom !== undefined) s.p.setZoom(v.zoom);
+  }
+  busy = false;
+}
+$('go').onsubmit = async e => {
+  e.preventDefault();
+  const q = $('q').value.trim(); if (!q || !svc) return;
+  const v = parse(q); if (v) return goTo(v);
+  if (/^https?:/i.test(q)) return say('That link has no position in it. Open it in Google Maps, then copy the long address from the address bar, or type the street address here.');
+  try {
+    const l = (await new google.maps.Geocoder().geocode({address: q})).results[0].geometry.location;
+    goTo({lat: l.lat(), lng: l.lng()});
+  } catch { say('Address search failed. It needs a key with the Geocoding API turned on. A pasted Google Maps link works without it.'); }
+};
+$('lock').onclick = () => {
+  locked = !locked;
+  $('lock').setAttribute('aria-pressed', locked);
+  $('lock').textContent = locked ? 'Views locked' : 'Views unlocked';
+  if (!locked || !S[0].p) return;
+  if (S[0].spot === S[1].spot) {
+    const a = S[0].p.getPov(), b = S[1].p.getPov();
+    offset = {heading: norm(b.heading - a.heading), pitch: b.pitch - a.pitch};
+  } else {                                  // walked apart: the side used last wins
+    const from = S[lead], to = S[1 - lead];
+    offset = {heading: 0, pitch: 0};
+    to.times = from.times; to.spot = from.spot; show(to); look(from);
+  }
+};
+$('match').onclick = () => {
+  if (!S[0].p) return;
+  offset = {heading: 0, pitch: 0};
+  busy = true; S[1].p.setPov(S[0].p.getPov()); S[1].p.setZoom(S[0].p.getZoom()); busy = false;
+};
+$('key').onclick = () => { $('keyin').value = ''; $('dlg').returnValue = ''; $('dlg').showModal(); };
+$('dlg').onclose = () => {
+  if ($('dlg').returnValue !== 'save') return;
+  const k = $('keyin').value.trim();
+  k ? localStorage.setItem('gmapsKey', k) : localStorage.removeItem('gmapsKey');
+  location.reload();
+};
+$('keyin').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('dlg').close('save'); } };
+window.gm_authFailure = () => say(localStorage.getItem('gmapsKey')
+  ? 'Google refused the API key. Check billing, that Maps JavaScript API is on, and that ' + location.origin + '/* is allowed.'
+  : 'Preview only: add an API key for normal colours.');
+
+window.init = () => {
+  svc = new google.maps.StreetViewService();
+  for (const s of S) {
+    s.p = new google.maps.StreetViewPanorama(s.view, {addressControl: false, fullscreenControl: false, motionTracking: false,
+      motionTrackingControl: false, showRoadLabels: false, zoomControl: s.i === 1, panControl: false, pov: {heading: START.heading, pitch: START.pitch}, zoom: START.zoom});
+    s.p.addListener('pano_changed', () => moved(s));
+    s.p.addListener('pov_changed', () => look(s));
+    s.p.addListener('zoom_changed', () => look(s));
+  }
+  const h = location.hash.slice(1).split(',');
+  if (h.length === 7 && h.slice(0, 5).every(x => x !== '' && isFinite(x))) {
+    [5, 6].forEach((n, i) => { if (h[n] === 'latest') S[i].target = 'latest'; else if (isFinite(h[n])) S[i].target = +h[n]; });
+    goTo({lat: +h[0], lng: +h[1], heading: +h[2], pitch: +h[3], zoom: +h[4]});
+  } else goTo(START);
+};
+const key = localStorage.getItem('gmapsKey');
+if (!key) $('key').textContent = 'Add API key';
+const sc = document.createElement('script');
+sc.src = 'https://maps.googleapis.com/maps/api/js?v=weekly&loading=async&callback=init' + (key ? '&key=' + encodeURIComponent(key) : '');
+sc.onerror = () => say('Could not reach Google Maps.');
+document.head.append(sc);
+</script>
+</body>
+</html>
